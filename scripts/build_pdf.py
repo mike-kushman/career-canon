@@ -1,4 +1,17 @@
 #!/usr/bin/env python3
+"""Append compensation and work-mode figures to the unchanged public ledger PDF.
+
+Usage:
+    python3 scripts/build_pdf.py [data.json] [base-ledger.pdf]
+
+With no arguments, the script reads both artifacts from the canonical public
+job-hunt-tracker site. The original PDF pages are copied first, without
+restyling or re-pagination. Career Canon's visual appendix follows them.
+"""
+
+from __future__ import annotations
+
+import io
 import json
 import math
 import re
@@ -8,66 +21,82 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from pypdf import PdfReader, PdfWriter
 from reportlab.lib.colors import HexColor
-from reportlab.lib.pagesizes import landscape, letter
+from reportlab.lib.pagesizes import letter
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen.canvas import Canvas
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "public" / "Career_Canon.pdf"
-SOURCE = "https://mike-kushman.github.io/job-hunt-tracker/data.json"
+OUTPUT = ROOT / "public" / "Job_Hunt_Ledger.pdf"
+COMPAT_OUTPUT = ROOT / "public" / "Career_Canon.pdf"
+UPSTREAM_DATA = "https://mike-kushman.github.io/job-hunt-tracker/data.json"
+UPSTREAM_PDF = (
+    "https://mike-kushman.github.io/job-hunt-tracker/Job_Hunt_Ledger.pdf"
+)
 
-PAGE_W, PAGE_H = landscape(letter)
-MARGIN = 34
-
-PAPER = HexColor("#F4F0E8")
-INK = HexColor("#171A1C")
-MUTED = HexColor("#656966")
-FAINT = HexColor("#9A9A91")
-LINE = HexColor("#D4D0C7")
-SAND = HexColor("#A77D2F")
-SAND_PALE = HexColor("#E9DFC8")
-BLUE = HexColor("#4479C4")
-GREEN = HexColor("#25865F")
-AMBER = HexColor("#B67817")
-RED = HexColor("#C34E48")
+PAGE_W, PAGE_H = letter
+MARGIN = 38
+INK = HexColor("#1A1A1A")
+MUTED = HexColor("#5D636B")
+FAINT = HexColor("#8B9096")
+LINE = HexColor("#D7DADF")
+PALE = HexColor("#F2F4F7")
+BLUE = HexColor("#2C64A3")
+BLUE_PALE = HexColor("#DDE8F5")
+GREY = HexColor("#9AA3AE")
+GREY_PALE = HexColor("#E7EAEE")
 WHITE = HexColor("#FFFFFF")
 
 
-def load_ledger():
-    if len(sys.argv) > 1:
-        return json.loads(Path(sys.argv[1]).read_text())
+def fetch_bytes(url: str) -> bytes:
     bucket = int(datetime.now().timestamp() // 300)
+    separator = "&" if "?" in url else "?"
     request = urllib.request.Request(
-        f"{SOURCE}?cb={bucket}", headers={"Accept": "application/json"}
+        f"{url}{separator}cb={bucket}",
+        headers={"Accept": "*/*", "User-Agent": "Career-Canon-PDF/1.0"},
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.load(response)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
 
 
-def flatten(ledger):
-    return [row for section in ledger["sections"] for row in section["rows"]]
+def load_inputs() -> tuple[dict, bytes]:
+    if len(sys.argv) > 1:
+        ledger = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    else:
+        ledger = json.loads(fetch_bytes(UPSTREAM_DATA))
+
+    if len(sys.argv) > 2:
+        base_pdf = Path(sys.argv[2]).read_bytes()
+    else:
+        base_pdf = fetch_bytes(UPSTREAM_PDF)
+
+    if not base_pdf.startswith(b"%PDF"):
+        raise SystemExit("The upstream ledger PDF was not a valid PDF.")
+    return ledger, base_pdf
 
 
-def status_key(status):
-    text = status.lower()
-    if "conversation" in text:
-        return "conversation"
-    if "rejected" in text:
-        return "rejected"
-    if "✓" in status:
-        return "confirmed"
-    return "submitted"
+def flatten(ledger: dict) -> list[dict]:
+    return [
+        row
+        for section in ledger.get("sections", [])
+        for row in section.get("rows", [])
+    ]
 
 
-def salary_value(base, token):
-    number = float(token.replace(",", ""))
-    return number * 1000 if "k" in base.lower() or number < 1000 else number
+def salary_value(base: str, token: str) -> float:
+    value = float(token.replace(",", ""))
+    return value * 1000 if "k" in base.lower() or value < 1000 else value
 
 
-def parse_salary(raw):
-    if not raw or raw == "—" or re.search(r"/\s*(hr|hour)|hourly", raw, re.I):
+def parse_salary(raw: str) -> dict | None:
+    if (
+        not raw
+        or raw == "—"
+        or re.search(r"€|£|/\s*(hr|hour)|hourly", raw, re.I)
+        or "$" not in raw
+    ):
         return None
     base = raw.split("+")[0].strip()
     match = re.search(
@@ -80,39 +109,41 @@ def parse_salary(raw):
     high = salary_value(base, match.group(2)) if match.group(2) else low
     if low < 50000 or high > 1000000 or high < low:
         return None
-    kind = "range" if match.group(2) else "floor" if re.search(r"\+|starting|from|min", raw, re.I) else "point"
-    return {"min": low, "max": high, "mid": (low + high) / 2, "kind": kind}
+    return {"min": low, "max": high, "mid": (low + high) / 2}
 
 
-def work_mode(location):
+def work_mode(location: str) -> str:
     if not location or location == "—":
         return "Not recorded"
-    text = location.lower()
-    if re.search(r"\bhybrid\b", text):
+    if re.search(r"\bhybrid\b", location, re.I):
         return "Hybrid"
-    if re.search(r"\bremote\b|remote-friendly|distributed", text):
+    if re.search(r"\bremote\b|remote-friendly|distributed", location, re.I):
         return "Remote / flexible"
-    if re.search(r"on[- ]?site|in[- ]?person|office 5d|office five", text):
+    if re.search(
+        r"on[- ]?site|in[- ]?person|office five|office 5d", location, re.I
+    ):
         return "On-site"
     return "Location listed"
 
 
-def money(value):
-    if not value:
-        return "—"
-    thousands = value / 1000
-    return f"${thousands:.1f}K" if not thousands.is_integer() else f"${int(thousands)}K"
-
-
-def median(values):
-    values = sorted(values)
-    if not values:
+def median(values: list[float]) -> float:
+    ordered = sorted(values)
+    if not ordered:
         return 0
-    middle = len(values) // 2
-    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def fit_text(text, width, font="Helvetica", size=8):
+def money(value: float) -> str:
+    thousands = value / 1000
+    if float(thousands).is_integer():
+        return f"${int(thousands)}K"
+    return f"${thousands:.1f}K"
+
+
+def fit_text(text: str, width: float, font: str, size: float) -> str:
     text = str(text)
     if stringWidth(text, font, size) <= width:
         return text
@@ -122,379 +153,403 @@ def fit_text(text, width, font="Helvetica", size=8):
     return text + suffix
 
 
-def set_fill(canvas, color):
-    canvas.setFillColor(color)
-    canvas.setStrokeColor(color)
-
-
-def page_background(canvas):
-    set_fill(canvas, PAPER)
-    canvas.rect(0, 0, PAGE_W, PAGE_H, fill=1, stroke=0)
-
-
-def footer(canvas, page_number, ledger):
+def page_header(
+    canvas: Canvas, title: str, subtitle: str, appendix_page: int
+) -> None:
+    canvas.setFillColor(INK)
+    canvas.setFont("Times-Bold", 8)
+    canvas.drawString(MARGIN, PAGE_H - 37, "VISUAL APPENDIX")
+    canvas.setFillColor(BLUE)
+    canvas.setFont("Helvetica-Bold", 7)
+    canvas.drawRightString(
+        PAGE_W - MARGIN, PAGE_H - 37, "COMPENSATION & WORK MODE"
+    )
     canvas.setStrokeColor(LINE)
-    canvas.line(MARGIN, 22, PAGE_W - MARGIN, 22)
+    canvas.line(MARGIN, PAGE_H - 45, PAGE_W - MARGIN, PAGE_H - 45)
+    canvas.setFillColor(INK)
+    canvas.setFont("Times-Bold", 21)
+    canvas.drawString(MARGIN, PAGE_H - 72, title)
+    canvas.setFillColor(MUTED)
+    canvas.setFont("Helvetica", 8)
+    canvas.drawString(MARGIN, PAGE_H - 87, subtitle)
+
+    canvas.setStrokeColor(LINE)
+    canvas.line(MARGIN, 26, PAGE_W - MARGIN, 26)
     canvas.setFillColor(MUTED)
     canvas.setFont("Helvetica", 6.5)
-    canvas.drawString(MARGIN, 10, "CAREER CANON · VERIFIED JOB-APPLICATION LEDGER")
+    canvas.drawString(
+        MARGIN,
+        14,
+        "ADDITIVE FIGURES - ORIGINAL LEDGER PAGES ABOVE ARE UNCHANGED",
+    )
     canvas.drawRightString(
-        PAGE_W - MARGIN,
-        10,
-        f"{ledger['meta']['updated']} · PAGE {page_number}",
+        PAGE_W - MARGIN, 14, f"VISUAL APPENDIX {appendix_page}"
     )
 
 
-def title_block(canvas, kicker, title, subtitle=""):
-    canvas.setFillColor(SAND)
-    canvas.setFont("Helvetica-Bold", 7)
-    canvas.drawString(MARGIN, PAGE_H - 43, kicker.upper())
-    canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 23)
-    canvas.drawString(MARGIN, PAGE_H - 70, title)
-    if subtitle:
-        canvas.setFillColor(MUTED)
-        canvas.setFont("Helvetica", 8.5)
-        canvas.drawString(MARGIN, PAGE_H - 86, subtitle)
-
-
-def draw_kpi(canvas, x, y, width, label, value, note):
+def draw_kpi(
+    canvas: Canvas, x: float, y: float, width: float, value: str, label: str
+) -> None:
     canvas.setFillColor(WHITE)
-    canvas.roundRect(x, y, width, 70, 7, fill=1, stroke=0)
     canvas.setStrokeColor(LINE)
-    canvas.roundRect(x, y, width, 70, 7, fill=0, stroke=1)
-    canvas.setFillColor(SAND)
-    canvas.setFont("Helvetica-Bold", 6.5)
-    canvas.drawString(x + 12, y + 53, label.upper())
+    canvas.roundRect(x, y, width, 57, 5, fill=1, stroke=1)
     canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 19)
-    canvas.drawString(x + 12, y + 28, value)
+    canvas.setFont("Times-Bold", 17)
+    canvas.drawString(x + 10, y + 30, value)
     canvas.setFillColor(MUTED)
-    canvas.setFont("Helvetica", 6.8)
-    canvas.drawString(x + 12, y + 12, fit_text(note, width - 24, size=6.8))
+    canvas.setFont("Helvetica-Bold", 6.5)
+    canvas.drawString(x + 10, y + 13, label.upper())
 
 
-def draw_overview(canvas, ledger, rows, page_number):
-    page_background(canvas)
-    title_block(
+def draw_hbar(
+    canvas: Canvas,
+    x: float,
+    y: float,
+    label: str,
+    value: int,
+    maximum: int,
+    width: float,
+    color=BLUE,
+) -> None:
+    label_w = 108
+    count_w = 24
+    track_w = width - label_w - count_w
+    canvas.setFillColor(INK)
+    canvas.setFont("Helvetica", 7.5)
+    canvas.drawString(x, y + 3, label)
+    canvas.setFillColor(PALE)
+    canvas.roundRect(x + label_w, y, track_w, 12, 3, fill=1, stroke=0)
+    canvas.setFillColor(color)
+    canvas.roundRect(
+        x + label_w,
+        y,
+        max(2, track_w * value / max(1, maximum)),
+        12,
+        3,
+        fill=1,
+        stroke=0,
+    )
+    canvas.setFillColor(INK)
+    canvas.setFont("Helvetica-Bold", 7.5)
+    canvas.drawRightString(x + width, y + 3, str(value))
+
+
+def draw_summary(canvas: Canvas, rows: list[dict], appendix_page: int) -> None:
+    bands = [
+        {"row": row, "band": band}
+        for row in rows
+        if (band := parse_salary(row.get("salary", "")))
+    ]
+    listed = sum(
+        bool(row.get("salary")) and row.get("salary") != "—" for row in rows
+    )
+    lows = [item["band"]["min"] for item in bands]
+    highs = [item["band"]["max"] for item in bands]
+    mids = [item["band"]["mid"] for item in bands]
+    over_200 = sum(item["band"]["max"] >= 200000 for item in bands)
+
+    page_header(
         canvas,
-        "Michael Kushman",
-        "Career Canon",
-        "Verified applications, compensation, place, and follow-through.",
+        "Compensation at a glance",
+        "Only explicit ledger values are counted; missing and ambiguous values remain visible.",
+        appendix_page,
     )
 
-    bands = [(row, parse_salary(row["salary"])) for row in rows]
-    bands = [(row, band) for row, band in bands if band]
-    lows = [band["min"] for _, band in bands]
-    highs = [band["max"] for _, band in bands]
-    mids = [band["mid"] for _, band in bands]
-    statuses = Counter(status_key(row["status"]) for row in rows)
-    salary_known = sum(row["salary"] != "—" for row in rows)
-
-    gap = 10
-    kpi_w = (PAGE_W - (2 * MARGIN) - (3 * gap)) / 4
+    gap = 8
+    kpi_w = (PAGE_W - 2 * MARGIN - 4 * gap) / 5
     kpis = [
-        (
-            "Median listed range",
-            f"{money(median(lows))}-{money(median(highs))}",
-            f"{len(bands)} parseable annual salaries",
-        ),
-        ("Median midpoint", money(median(mids)), "posted base ranges only"),
-        (
-            "Human engagement",
-            str(statuses["conversation"]),
-            f"{round(statuses['conversation'] / len(rows) * 100)}% of applications",
-        ),
-        (
-            "Comp coverage",
-            f"{round(salary_known / len(rows) * 100)}%",
-            f"{salary_known} of {len(rows)} include pay details",
-        ),
+        (str(listed), "Comp listed"),
+        (str(len(bands)), "Annual USD"),
+        (f"{money(median(lows))}-{money(median(highs))}", "Median range"),
+        (money(median(mids)), "Median midpoint"),
+        (str(over_200), "$200K+ ceilings"),
     ]
-    for index, item in enumerate(kpis):
-        draw_kpi(
-            canvas,
-            MARGIN + index * (kpi_w + gap),
-            PAGE_H - 174,
-            kpi_w,
-            *item,
-        )
+    y = PAGE_H - 164
+    for index, (value, label) in enumerate(kpis):
+        draw_kpi(canvas, MARGIN + index * (kpi_w + gap), y, kpi_w, value, label)
 
-    # Status distribution
-    left = MARGIN
-    top = PAGE_H - 208
-    status_width = 354
+    # Compensation coverage
+    section_y = PAGE_H - 205
     canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 11)
-    canvas.drawString(left, top, "CURRENT STATUS")
+    canvas.setFont("Times-Bold", 12)
+    canvas.drawString(MARGIN, section_y, "Compensation coverage")
     canvas.setFillColor(MUTED)
-    canvas.setFont("Helvetica", 7)
-    canvas.drawString(left, top - 13, "One segment per current row state; ATS receipts remain cumulative.")
+    canvas.setFont("Helvetica", 7.5)
+    canvas.drawString(
+        MARGIN,
+        section_y - 14,
+        "Every application appears in exactly one coverage bucket.",
+    )
 
-    status_colors = {
-        "conversation": GREEN,
-        "confirmed": BLUE,
-        "submitted": AMBER,
-        "rejected": RED,
-    }
-    status_labels = {
-        "conversation": "Conversation",
-        "confirmed": "Confirmed now",
-        "submitted": "Submitted, no reply",
-        "rejected": "Rejected",
-    }
-    bar_y = top - 43
-    cursor = left
-    for key in ("conversation", "confirmed", "submitted", "rejected"):
-        segment = status_width * statuses[key] / len(rows)
-        canvas.setFillColor(status_colors[key])
-        canvas.rect(cursor, bar_y, max(1, segment), 20, fill=1, stroke=0)
-        cursor += segment
-    legend_y = bar_y - 22
-    for index, key in enumerate(("conversation", "confirmed", "submitted", "rejected")):
-        x = left + (index % 2) * 175
-        y = legend_y - (index // 2) * 19
-        canvas.setFillColor(status_colors[key])
-        canvas.roundRect(x, y, 7, 7, 2, fill=1, stroke=0)
+    coverage = [
+        ("Annual USD figures", len(bands), BLUE),
+        ("Listed, not comparable", listed - len(bands), GREY),
+        ("Not recorded", len(rows) - listed, HexColor("#C9CDD2")),
+    ]
+    bar_y = section_y - 47
+    total_w = PAGE_W - 2 * MARGIN
+    cursor = MARGIN
+    for _label, value, color in coverage:
+        width = total_w * value / max(1, len(rows))
+        canvas.setFillColor(color)
+        canvas.rect(cursor, bar_y, max(1, width), 22, fill=1, stroke=0)
+        cursor += width
+    legend_y = bar_y - 20
+    for index, (label, value, color) in enumerate(coverage):
+        x = MARGIN + index * 170
+        canvas.setFillColor(color)
+        canvas.roundRect(x, legend_y, 8, 8, 2, fill=1, stroke=0)
         canvas.setFillColor(INK)
-        canvas.setFont("Helvetica-Bold", 7)
-        canvas.drawString(x + 13, y, f"{statuses[key]} {status_labels[key]}")
+        canvas.setFont("Helvetica-Bold", 7.5)
+        canvas.drawString(x + 13, legend_y + 1, f"{value} {label}")
 
-    # Work-mode bars
-    mode_x = 424
+    # Work mode
+    section_y = legend_y - 47
     canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 11)
-    canvas.drawString(mode_x, top, "WORK-MODE MIX")
+    canvas.setFont("Times-Bold", 12)
+    canvas.drawString(MARGIN, section_y, "Where the work happens")
     canvas.setFillColor(MUTED)
-    canvas.setFont("Helvetica", 7)
-    canvas.drawString(mode_x, top - 13, "Derived from the raw location text; unknown stays visible.")
-    modes = Counter(work_mode(row["location"]) for row in rows)
-    mode_labels = [
+    canvas.setFont("Helvetica", 7.5)
+    canvas.drawString(
+        MARGIN,
+        section_y - 14,
+        "Classified only from the written location field; no missing mode is inferred.",
+    )
+    mode_order = [
         "Remote / flexible",
         "Hybrid",
         "On-site",
         "Location listed",
         "Not recorded",
     ]
-    for index, label in enumerate(mode_labels):
-        y = top - 42 - index * 25
-        canvas.setFillColor(MUTED)
-        canvas.setFont("Helvetica", 7)
-        canvas.drawString(mode_x, y + 2, label)
-        canvas.setFillColor(HexColor("#DDD8CC"))
-        canvas.roundRect(mode_x + 96, y, 170, 8, 4, fill=1, stroke=0)
-        canvas.setFillColor(SAND if label != "Not recorded" else FAINT)
-        canvas.roundRect(
-            mode_x + 96,
+    modes = Counter(work_mode(row.get("location", "")) for row in rows)
+    maximum = max(modes.values(), default=1)
+    y = section_y - 43
+    for label in mode_order:
+        draw_hbar(
+            canvas,
+            MARGIN,
             y,
-            max(2, 170 * modes[label] / len(rows)),
-            8,
-            4,
+            label,
+            modes[label],
+            maximum,
+            PAGE_W - 2 * MARGIN,
+            GREY if label == "Not recorded" else BLUE,
+        )
+        y -= 23
+
+    # Salary midpoint histogram
+    section_y = y - 17
+    canvas.setFillColor(INK)
+    canvas.setFont("Times-Bold", 12)
+    canvas.drawString(MARGIN, section_y, "Annual USD midpoint distribution")
+    canvas.setFillColor(MUTED)
+    canvas.setFont("Helvetica", 7.5)
+    canvas.drawString(
+        MARGIN,
+        section_y - 14,
+        "Midpoints summarize written ranges; they are not offers or expected total compensation.",
+    )
+    buckets = [
+        ("Under $125K", lambda value: value < 125000),
+        ("$125K-$149K", lambda value: 125000 <= value < 150000),
+        ("$150K-$174K", lambda value: 150000 <= value < 175000),
+        ("$175K-$199K", lambda value: 175000 <= value < 200000),
+        ("$200K-$224K", lambda value: 200000 <= value < 225000),
+        ("$225K+", lambda value: value >= 225000),
+    ]
+    bucket_counts = [
+        (label, sum(check(value) for value in mids)) for label, check in buckets
+    ]
+    maximum = max((value for _, value in bucket_counts), default=1)
+    y = section_y - 43
+    for label, value in bucket_counts:
+        draw_hbar(
+            canvas,
+            MARGIN,
+            y,
+            label,
+            value,
+            maximum,
+            PAGE_W - 2 * MARGIN,
+        )
+        y -= 21
+
+    canvas.setFillColor(GREY_PALE)
+    canvas.roundRect(MARGIN, 42, PAGE_W - 2 * MARGIN, 39, 5, fill=1, stroke=0)
+    canvas.setFillColor(MUTED)
+    canvas.setFont("Helvetica", 7)
+    note = (
+        "Limits: equity and bonuses are not converted to cash; hourly and non-USD "
+        "figures are excluded; missing salaries and work modes are never guessed."
+    )
+    canvas.drawString(MARGIN + 10, 59, note)
+
+
+def draw_salary_map(
+    canvas: Canvas,
+    items: list[dict],
+    page_items: list[dict],
+    appendix_page: int,
+    part: int,
+    parts: int,
+) -> None:
+    low = min(item["band"]["min"] for item in items)
+    high = max(item["band"]["max"] for item in items)
+    domain_min = math.floor(low / 25000) * 25000
+    domain_max = math.ceil(high / 25000) * 25000
+    span = max(1, domain_max - domain_min)
+
+    page_header(
+        canvas,
+        f"Listed salary ranges ({part} of {parts})",
+        "Sorted by midpoint; raw ledger wording remains at right.",
+        appendix_page,
+    )
+
+    company_x = MARGIN
+    plot_x = 205
+    plot_w = 225
+    raw_x = 443
+    top_y = PAGE_H - 118
+    row_h = 21.5
+
+    canvas.setFillColor(MUTED)
+    canvas.setFont("Helvetica-Bold", 6)
+    canvas.drawString(company_x, top_y + 21, "COMPANY / ROLE")
+    canvas.drawString(plot_x, top_y + 21, "ANNUAL CASH RANGE")
+    canvas.drawString(raw_x, top_y + 21, "LEDGER VALUE")
+
+    for percent in (0, 25, 50, 75, 100):
+        x = plot_x + plot_w * percent / 100
+        canvas.setStrokeColor(LINE)
+        canvas.line(x, 44, x, top_y + 4)
+        canvas.setFillColor(FAINT)
+        canvas.setFont("Helvetica", 5.7)
+        label = money(domain_min + span * percent / 100)
+        canvas.drawCentredString(x, top_y + 9, label)
+
+    y = top_y - 10
+    for item in page_items:
+        row = item["row"]
+        band = item["band"]
+        canvas.setStrokeColor(LINE)
+        canvas.line(MARGIN, y - 7, PAGE_W - MARGIN, y - 7)
+
+        canvas.setFillColor(INK)
+        canvas.setFont("Helvetica-Bold", 6.7)
+        canvas.drawString(
+            company_x,
+            y + 3,
+            fit_text(row.get("company", ""), 145, "Helvetica-Bold", 6.7),
+        )
+        canvas.setFillColor(MUTED)
+        canvas.setFont("Helvetica", 5.7)
+        canvas.drawString(
+            company_x,
+            y - 5,
+            fit_text(row.get("role", ""), 145, "Helvetica", 5.7),
+        )
+
+        left = plot_x + (band["min"] - domain_min) / span * plot_w
+        right = plot_x + (band["max"] - domain_min) / span * plot_w
+        middle = plot_x + (band["mid"] - domain_min) / span * plot_w
+        canvas.setFillColor(BLUE_PALE)
+        canvas.roundRect(
+            left,
+            y - 3,
+            max(2, right - left),
+            9,
+            3,
             fill=1,
             stroke=0,
         )
+        canvas.setStrokeColor(BLUE)
+        canvas.line(left, y + 1.5, right, y + 1.5)
         canvas.setFillColor(INK)
-        canvas.setFont("Helvetica-Bold", 7)
-        canvas.drawRightString(mode_x + 288, y + 2, str(modes[label]))
+        canvas.rect(middle - 0.7, y - 5, 1.4, 13, fill=1, stroke=0)
 
-    # Cadence
-    cadence_y = 87
-    canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 11)
-    canvas.drawString(MARGIN, cadence_y + 127, "APPLICATION CADENCE")
-    canvas.setFillColor(MUTED)
-    canvas.setFont("Helvetica", 7)
-    canvas.drawString(MARGIN, cadence_y + 114, "Verified submissions by day, plus the cumulative total.")
-    daily = Counter(row["date"] for row in rows)
-    pairs = sorted(
-        daily.items(),
-        key=lambda item: tuple(int(part) for part in item[0].split("/")),
-    )
-    chart_x = MARGIN
-    chart_w = PAGE_W - (2 * MARGIN)
-    chart_h = 82
-    max_day = max(daily.values())
-    col_gap = 5
-    col_w = (chart_w - (len(pairs) - 1) * col_gap) / len(pairs)
-    cumulative = 0
-    points = []
-    for index, (date, count) in enumerate(pairs):
-        x = chart_x + index * (col_w + col_gap)
-        height = chart_h * count / max_day
-        canvas.setFillColor(SAND_PALE)
-        canvas.roundRect(x, cadence_y, col_w, chart_h, 2, fill=1, stroke=0)
-        canvas.setFillColor(SAND)
-        canvas.roundRect(x, cadence_y, col_w, height, 2, fill=1, stroke=0)
-        canvas.setFillColor(INK)
-        canvas.setFont("Helvetica-Bold", 6.5)
-        canvas.drawCentredString(x + col_w / 2, cadence_y + height + 5, str(count))
         canvas.setFillColor(MUTED)
-        canvas.setFont("Helvetica", 6.5)
-        canvas.drawCentredString(x + col_w / 2, cadence_y - 10, date)
-        cumulative += count
-        points.append(
-            (
-                x + col_w / 2,
-                cadence_y + chart_h * cumulative / len(rows),
-            )
+        canvas.setFont("Helvetica", 5.9)
+        canvas.drawString(
+            raw_x,
+            y,
+            fit_text(row.get("salary", ""), PAGE_W - MARGIN - raw_x, "Helvetica", 5.9),
         )
-    canvas.setStrokeColor(INK)
-    canvas.setLineWidth(1.2)
-    for first, second in zip(points, points[1:]):
-        canvas.line(first[0], first[1], second[0], second[1])
-    for x, y in points:
-        canvas.setFillColor(INK)
-        canvas.circle(x, y, 2.2, fill=1, stroke=0)
-
-    footer(canvas, page_number, ledger)
+        y -= row_h
 
 
-def draw_salary_page(canvas, ledger, rows, page_number, page_index, page_count):
-    page_background(canvas)
-    title_block(
-        canvas,
-        f"Salary map · {page_index + 1} of {page_count}",
-        "Listed base salary ranges",
-        "Sorted by midpoint. Equity and bonus remain unvalued; missing and nonnumeric compensation is not plotted.",
-    )
-    bands = [(row, parse_salary(row["salary"])) for row in rows]
-    bands = [(row, band) for row, band in bands if band]
-    domain_min = math.floor(min(band["min"] for _, band in bands) / 25000) * 25000
-    domain_max = math.ceil(max(band["max"] for _, band in bands) / 25000) * 25000
-    plot_x = 318
-    plot_w = PAGE_W - MARGIN - plot_x
-    top = PAGE_H - 116
-    row_h = 22
-
-    # Axis
-    canvas.setStrokeColor(LINE)
-    for index in range(6):
-        x = plot_x + plot_w * index / 5
-        canvas.line(x, top + 11, x, 55)
-        value = domain_min + (domain_max - domain_min) * index / 5
-        canvas.setFillColor(MUTED)
-        canvas.setFont("Helvetica", 6)
-        canvas.drawCentredString(x, top + 17, money(value))
-
-    for index, (row, band) in enumerate(bands):
-        y = top - index * row_h
-        if y < 53:
-            break
-        canvas.setFillColor(INK)
-        canvas.setFont("Helvetica-Bold", 7.2)
-        canvas.drawString(MARGIN, y, fit_text(row["company"], 98, "Helvetica-Bold", 7.2))
-        canvas.setFillColor(MUTED)
-        canvas.setFont("Helvetica", 6.2)
-        canvas.drawString(135, y, fit_text(row["role"], 168, "Helvetica", 6.2))
-        left = plot_x + plot_w * (band["min"] - domain_min) / (domain_max - domain_min)
-        right = plot_x + plot_w * (band["max"] - domain_min) / (domain_max - domain_min)
-        canvas.setStrokeColor(SAND)
-        canvas.setLineWidth(3)
-        canvas.line(left, y + 1, max(left + 1, right), y + 1)
-        mid = (left + right) / 2
-        canvas.setFillColor(SAND)
-        canvas.circle(mid, y + 1, 3.2, fill=1, stroke=0)
-        if band["kind"] == "floor":
-            canvas.setFont("Helvetica-Bold", 8)
-            canvas.drawString(right + 3, y - 1, ">")
-        canvas.setFillColor(INK)
-        canvas.setFont("Helvetica", 6.4)
-        canvas.drawRightString(PAGE_W - MARGIN, y, fit_text(row["salary"], 97, size=6.4))
-        canvas.setStrokeColor(LINE)
-        canvas.setLineWidth(0.35)
-        canvas.line(MARGIN, y - 8, PAGE_W - MARGIN, y - 8)
-
-    footer(canvas, page_number, ledger)
-
-
-def draw_ledger_page(canvas, ledger, rows, page_number, page_index, page_count):
-    page_background(canvas)
-    title_block(
-        canvas,
-        f"Verified ledger · {page_index + 1} of {page_count}",
-        "Every application",
-        "Current row state, original compensation text, work location, and submission date.",
-    )
-    columns = [
-        ("COMPANY / ROLE", MARGIN, 225),
-        ("COMPENSATION", 260, 140),
-        ("LOCATION", 410, 175),
-        ("STATUS", 595, 100),
-        ("SENT", 705, 50),
-    ]
-    header_y = PAGE_H - 112
-    canvas.setFillColor(INK)
-    canvas.roundRect(MARGIN, header_y - 4, PAGE_W - (2 * MARGIN), 20, 4, fill=1, stroke=0)
-    canvas.setFillColor(PAPER)
-    canvas.setFont("Helvetica-Bold", 6.3)
-    for label, x, _ in columns:
-        canvas.drawString(x + 5, header_y + 3, label)
-
-    status_colors = {
-        "conversation": GREEN,
-        "confirmed": BLUE,
-        "submitted": AMBER,
-        "rejected": RED,
-    }
-    row_h = 30
-    top = header_y - 23
-    for index, row in enumerate(rows):
-        y = top - index * row_h
-        if index % 2:
-            canvas.setFillColor(WHITE)
-            canvas.rect(MARGIN, y - 8, PAGE_W - (2 * MARGIN), row_h, fill=1, stroke=0)
-        canvas.setFillColor(INK)
-        canvas.setFont("Helvetica-Bold", 7)
-        canvas.drawString(MARGIN + 5, y + 8, fit_text(row["company"], 102, "Helvetica-Bold", 7))
-        canvas.setFillColor(MUTED)
-        canvas.setFont("Helvetica", 6.3)
-        canvas.drawString(MARGIN + 5, y - 2, fit_text(row["role"], 215, size=6.3))
-        canvas.setFillColor(INK)
-        canvas.drawString(265, y + 3, fit_text("Not posted" if row["salary"] == "—" else row["salary"], 130, size=6.3))
-        canvas.drawString(415, y + 3, fit_text("Not recorded" if row["location"] == "—" else row["location"], 165, size=6.3))
-        key = status_key(row["status"])
-        canvas.setFillColor(status_colors[key])
-        canvas.roundRect(600, y - 1, 5, 5, 1.5, fill=1, stroke=0)
-        canvas.setFillColor(INK)
-        canvas.drawString(610, y + 1, fit_text(row["status"], 80, size=6.3))
-        canvas.drawString(710, y + 1, row["date"])
-        canvas.setStrokeColor(LINE)
-        canvas.setLineWidth(0.35)
-        canvas.line(MARGIN, y - 8, PAGE_W - MARGIN, y - 8)
-
-    footer(canvas, page_number, ledger)
-
-
-def build():
-    ledger = load_ledger()
+def build_appendix(ledger: dict) -> bytes:
     rows = flatten(ledger)
-    salary_rows = sorted(
-        [row for row in rows if parse_salary(row["salary"])],
-        key=lambda row: parse_salary(row["salary"])["mid"],
-        reverse=True,
-    )
-    salary_chunks = [salary_rows[index:index + 20] for index in range(0, len(salary_rows), 20)]
-    ledger_chunks = [rows[index:index + 14] for index in range(0, len(rows), 14)]
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    canvas = Canvas(str(OUTPUT), pagesize=landscape(letter))
-    canvas.setTitle("Career Canon — Michael Kushman")
-    canvas.setAuthor("Michael Kushman")
-    page = 1
-    draw_overview(canvas, ledger, rows, page)
+    items = [
+        {"row": row, "band": band}
+        for row in rows
+        if (band := parse_salary(row.get("salary", "")))
+    ]
+    items.sort(key=lambda item: item["band"]["mid"], reverse=True)
+
+    buffer = io.BytesIO()
+    canvas = Canvas(buffer, pagesize=letter, pageCompression=1)
+    draw_summary(canvas, rows, 1)
     canvas.showPage()
-    page += 1
-    for index, chunk in enumerate(salary_chunks):
-        draw_salary_page(canvas, ledger, chunk, page, index, len(salary_chunks))
+
+    page_size = 29
+    pages = [
+        items[index : index + page_size]
+        for index in range(0, len(items), page_size)
+    ]
+    for index, page_items in enumerate(pages, start=1):
+        draw_salary_map(
+            canvas,
+            items,
+            page_items,
+            appendix_page=index + 1,
+            part=index,
+            parts=len(pages),
+        )
         canvas.showPage()
-        page += 1
-    for index, chunk in enumerate(ledger_chunks):
-        draw_ledger_page(canvas, ledger, chunk, page, index, len(ledger_chunks))
-        if index != len(ledger_chunks) - 1:
-            canvas.showPage()
-        page += 1
+
     canvas.save()
-    print(f"Wrote {OUTPUT} with {page - 1} pages and {len(rows)} ledger rows.")
+    return buffer.getvalue()
+
+
+def merge_pdf(base_pdf: bytes, appendix_pdf: bytes) -> tuple[bytes, int, int]:
+    base = PdfReader(io.BytesIO(base_pdf))
+    appendix = PdfReader(io.BytesIO(appendix_pdf))
+    writer = PdfWriter()
+    for page in base.pages:
+        writer.add_page(page)
+    for page in appendix.pages:
+        writer.add_page(page)
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue(), len(base.pages), len(appendix.pages)
+
+
+def main() -> int:
+    ledger, base_pdf = load_inputs()
+    rows = flatten(ledger)
+    if len(rows) != ledger["meta"]["scoreboard"]["applications_in"]:
+        raise SystemExit("Ledger row count does not match applications_in.")
+
+    appendix_pdf = build_appendix(ledger)
+    combined, base_pages, appendix_pages = merge_pdf(base_pdf, appendix_pdf)
+    OUTPUT.write_bytes(combined)
+    COMPAT_OUTPUT.write_bytes(combined)
+
+    reopened = PdfReader(io.BytesIO(combined))
+    expected = base_pages + appendix_pages
+    if len(reopened.pages) != expected:
+        raise SystemExit("Combined PDF page count did not validate.")
+
+    print(f"rows             {len(rows)}")
+    print(f"original pages   {base_pages}")
+    print(f"appendix pages   {appendix_pages}")
+    print(f"combined pages   {len(reopened.pages)}")
+    print(f"pdf              {OUTPUT}")
+    print(f"compatibility    {COMPAT_OUTPUT}")
+    return 0
 
 
 if __name__ == "__main__":
-    build()
+    raise SystemExit(main())

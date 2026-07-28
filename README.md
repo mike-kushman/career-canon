@@ -1,34 +1,39 @@
 # Career Canon
 
-Career Canon is the analytical companion to Michael Kushman's verified
-job-application ledger.
+Career Canon is a faithful clone of Michael Kushman's public job-application
+tracker with one additive view for compensation and work-mode figures.
 
-It reads the public ledger from
-`mike-kushman/job-hunt-tracker` through a same-origin data adapter and turns the
-same evidence into:
+The original tracker experience is preserved:
 
-- salary-range comparisons with transparent parsing coverage;
-- application cadence and current-status figures;
-- work-mode comparisons that keep unknown values visible;
-- a searchable, filterable copy of every canonical row; and
-- a print-ready analytical PDF.
+- the compact dark interface and seven canonical counters;
+- Overview, Every application, Replies & decisions, and Glossary;
+- the full date-grouped ledger with notes and glossary tooltips; and
+- hourly refresh from the verified public ledger.
 
-The original `data.json` remains the only source of truth during the transition.
-Career Canon does not write back to it or infer missing facts.
+The added **Salary & work mode** tab derives transparent comparisons only from
+values already written in the ledger. It does not infer missing salaries,
+convert equity or bonuses to cash, or assign a composite fit score.
 
-## Run locally
+The downloadable PDF starts with every unchanged page of the public
+`Job_Hunt_Ledger.pdf`, then appends compensation coverage, work-mode,
+distribution, and salary-range figures.
+
+The original
+[`mike-kushman/job-hunt-tracker`](https://github.com/mike-kushman/job-hunt-tracker)
+remains the canonical data source during the transition.
+
+## Local use
 
 ```bash
 npm install
+python3 -m pip install -r requirements-pdf.txt
 npm run dev
 ```
 
-## Validate
+## Validation
 
 ```bash
 npm run build
 npm test
 npm run pdf
 ```
-
-`LEDGER_SOURCE_URL` may point the adapter at a different compatible ledger.
