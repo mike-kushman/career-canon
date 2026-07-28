@@ -20,11 +20,19 @@ Career Canon is a faithful extension of
 ## Data
 
 - During the transition, the public `job-hunt-tracker/data.json` remains the
-  source of truth. Career Canon reads it through `/data.json` and does not
-  write back.
+  source of truth. Career Canon reads it directly from
+  `raw.githubusercontent.com/mike-kushman/job-hunt-tracker/main/data.json` and
+  does not write back.
 - Salary and work-mode figures must be derived only from explicit row values.
   Missing values remain visible. Do not convert equity, bonuses, hourly pay,
   non-USD salaries, or qualitative compensation into invented cash figures.
+
+## Hosting
+
+- Host and publish with GitHub Pages only.
+- Do not add ChatGPT Sites, Cloudflare, Vercel, Netlify, or another hosting
+  provider.
+- Keep the deployable static artifact entirely inside `public/`.
 
 ## PDF
 
@@ -41,9 +49,7 @@ Before publishing:
 
 ```bash
 npm run pdf
-npm run build
 npm test
-npm run lint
 ```
 
 Also verify that the original PDF pages raster-match the upstream PDF and that

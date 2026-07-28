@@ -26,6 +26,10 @@ test("preserves the original tracker and adds only the requested view", async ()
   assert.match(tracker, /Notes \/ Next/);
   assert.match(tracker, /const GLOSSARY =/);
   assert.match(tracker, /Page re-checks the ledger every hour/);
+  assert.match(
+    tracker,
+    /raw\.githubusercontent\.com\/mike-kushman\/job-hunt-tracker\/main\/data\.json/,
+  );
 
   for (const invariant of [
     "--bg: #0f1115",
@@ -43,7 +47,7 @@ test("preserves the original tracker and adds only the requested view", async ()
 
   assert.doesNotMatch(
     tracker,
-    /Decision view|Career Canon salary and application analytics|Work-mode mix/,
+    /Decision view|Career Canon salary and application analytics|Work-mode mix|glasscurrent|chatgpt-team|\/api\/ledger/,
   );
 });
 

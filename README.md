@@ -3,6 +3,12 @@
 Career Canon is a faithful clone of Michael Kushman's public job-application
 tracker with one additive view for compensation and work-mode figures.
 
+Public site:
+[`mike-kushman.github.io/career-canon`](https://mike-kushman.github.io/career-canon/)
+
+Combined PDF:
+[`Job_Hunt_Ledger.pdf`](https://mike-kushman.github.io/career-canon/Job_Hunt_Ledger.pdf)
+
 The original tracker experience is preserved:
 
 - the compact dark interface and seven canonical counters;
@@ -22,18 +28,19 @@ The original
 [`mike-kushman/job-hunt-tracker`](https://github.com/mike-kushman/job-hunt-tracker)
 remains the canonical data source during the transition.
 
+The site is static and hosted only with GitHub Pages. It reads the canonical
+ledger directly from the public GitHub repository.
+
 ## Local use
 
 ```bash
-npm install
 python3 -m pip install -r requirements-pdf.txt
-npm run dev
+npm run serve
 ```
 
 ## Validation
 
 ```bash
-npm run build
 npm test
 npm run pdf
 ```

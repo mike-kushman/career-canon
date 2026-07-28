@@ -670,7 +670,7 @@ function stampChecked(){
 }
 
 function load(){
-  return fetch('data.json?cb=' + Date.now(), { cache: 'no-store' })
+  return fetch('https://raw.githubusercontent.com/mike-kushman/job-hunt-tracker/main/data.json?cb=' + Date.now(), { cache: 'no-store' })
     .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); return res.text(); })
     .then(raw => {
       lastCheck = Date.now();
